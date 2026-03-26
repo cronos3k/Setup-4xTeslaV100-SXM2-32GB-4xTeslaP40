@@ -1,0 +1,207 @@
+# Resurrecting Datacenter GPUs: A Complete Guide to Running Modern LLMs on Tesla V100 + P40
+
+> **How to build a ~220 GB VRAM local inference server from "obsolete" hardware for less than the price of a consumer GPU.**
+
+## Table of Contents
+
+- [Why This Exists](#why-this-exists)
+- [Hardware](#hardware)
+- [OS Installation](#os-installation)
+- [NVIDIA Driver it draws all power through the PCIe slot (250W TDP).
+- **Power budget**: plan for ~1200-1500W under full load across all 8 GPUs plus the EPYC system. A standard 1600W server PSU handles this, but consumer PSUs will not.
+- **Cooling**: these are all passive-cooled datacenter cards. They need serious airflow. A server chassis with high-RPM fans is recommended. If you're mounting these in a desktop case, you need aftermarket blower fans or active cooling solutions.
+
+## OS Installation
+
+### Ubuntu 24.04 LTS (Noble Numbat) The Most Important Step
+
+This is the single decision that determines whether your setup works or becomes a weekend of debugging.
+
+### Which driver and why
+
+| Driver Branch | Pascal (P40) Support | Volta (V100) Support | Recommended |
+|---------------|---------------------|---------------------|-------------|
+| 535-server | Yes | Yes | Works but old |
+| 550-server | Yes | Yes | Good option |
+| **570-server** | **Yes** | **Yes** | **Best current choice** |
+| 575+ | Degraded/dropped | Yes | Avoid for mixed setups |
+
+**Use `nvidia-driver-570-server`**. The `-server` variant is critical all 8 GPUs visible:
+
+```
++-----------------------------------------------------------------------------------------+
+| NVIDIA-SMI 570.211.01             Driver Version: 570.211.01     CUDA Version: 12.8     |
+|-----------------------------------------+------------------------+----------------------+
+| GPU  Name                 Persistence-M | Bus-Id          Disp.A | Volatile Uncorr. ECC |
+|   0  Tesla V100-SXM2-32GB          Off | 00000000:03:00.0   Off |                    0 |
+|   1  Tesla V100-SXM2-32GB          Off | 00000000:04:00.0   Off |                    0 |
+|   2  Tesla P40                      Off | 00000000:28:00.0   Off |                    0 |
+|   3  Tesla P40                      Off | 00000000:29:00.0   Off |                    0 |
+|   4  Tesla P40                      Off | 00000000:43:00.0   Off |                    0 |
+|   5  Tesla P40                      Off | 00000000:44:00.0   Off |                    0 |
+|   6  Tesla V100-SXM2-32GB          Off | 00000000:63:00.0   Off |                    0 |
+|   7  Tesla V100-SXM2-32GB          Off | 00000000:64:00.0   Off |                    0 |
++-----------------------------------------+------------------------+----------------------+
+```
+
+If any GPUs are missing, check `dmesg | grep -i nvidia` and `lspci | grep -i nvidia`.
+
+### PIN THE DRIVER THIS IS THE KEY FLAG
+cmake -B build \
+ -DGGML_CUDA=ON \
+ -DCMAKE_CUDA_ARCHITECTURES="61;70"
+
+# Build using all available cores
+cmake --build build --config Release -j $(nproc)
+```
+
+### What happens if you don't set CMAKE_CUDA_ARCHITECTURES?
+
+CMake will auto-detect one GPU and compile only for that architecture. Then when llama.cpp tries to use a GPU with a different compute capability, you get:
+
+```
+CUDA error: no kernel image is available for execution on the device
+```
+
+This error is CUDA's way of saying "I was compiled for architecture X but this GPU is architecture Y." The fix is always to recompile with both architectures specified.
+
+### Running the server with all 8 GPUs
+
+```bash
+# Equal split across all GPUs
+./build/bin/llama-server \
+ -m /path/to/model.gguf \
+ -ngl 99 \
+ --tensor-split 1,1,1,1,1,1,1,1 \
+ --host 0.0.0.0 \
+ --port 8080
+
+# Weighted split (V100s get more layers because they're faster)
+# GPUs 0,1 = V100, 2-5 = P40, 6,7 = V100
+./build/bin/llama-server \
+ -m /path/to/model.gguf \
+ -ngl 99 \
+ --tensor-split 2,2,1,1,1,1,2,2 \
+ --host 0.0.0.0 \
+ --port 8080
+```
+
+### Useful flags
+
+| Flag | Purpose |
+|------|---------|
+| `-ngl 99` | Offload all layers to GPU |
+| `--tensor-split` | Comma-separated weights for layer distribution |
+| `-c 4096` | Context length (increase for longer conversations) |
+| `--threads 32` | CPU threads for non-GPU work |
+| `--host 0.0.0.0` | Listen on all interfaces (for network access) |
+| `--port 8080` | API port |
+
+## LM Studio on Linux with Multi-GPU
+
+LM Studio uses llama.cpp internally, so it benefits from the same CUDA setup. However, it ships its own bundled llama.cpp backend, so you don't need to worry about compiling it won't see your GPUs properly.
+
+```bash
+#!/bin/bash
+# lm-studio.sh with 220GB of VRAM, you can afford to be generous
+
+## Ollama Setup
+
+Ollama is the simplest way to get a multi-GPU inference API running.
+
+```bash
+curl -fsSL https://ollama.com/install.sh | sh
+```
+
+Ollama auto-detects all NVIDIA GPUs and handles multi-GPU tensor splitting automatically. No manual configuration needed for basic use.
+
+```bash
+# Verify
+ollama --version
+# Expected: 0.14.3 (or newer)
+
+# Pull and run a model
+ollama pull llama3:70b
+ollama run llama3:70b
+```
+
+To serve as an API endpoint:
+
+```bash
+OLLAMA_HOST=0.0.0.0:11434 ollama serve
+```
+
+## PyTorch (Optional)
+
+If you need PyTorch for Hugging Face Transformers, vLLM, or custom inference scripts:
+
+```bash
+python3 -m venv torch-env
+source torch-env/bin/activate
+
+# Install PyTorch with CUDA 12.1 support (covers both sm_61 and sm_70)
+pip install torch --index-url https://download.pytorch.org/whl/cu121
+```
+
+Verify:
+
+```python
+import torch
+print(f"CUDA available: {torch.cuda.is_available()}")
+print(f"GPU count: {torch.cuda.device_count()}")
+for i in range(torch.cuda.device_count()):
+   print(f"  GPU {i}: {torch.cuda.get_device_name(i)}")
+```
+
+**Note on mixed-architecture multi-GPU with PyTorch:** NCCL-based parallelism (DataParallel, DistributedDataParallel) may not work across V100 and P40 due to P2P transfer limitations. Use **device_map** (Hugging Face Accelerate) or **tensor parallelism** (vLLM) instead, which route through system RAM.
+
+## Performance and What You Can Run
+
+### VRAM budget
+
+```
+4x V100-SXM2-32GB:  131,072 MiB  (128.0 GiB)
+4x P40:              93,696 MiB  ( 91.5 GiB)
+some P40s are picky about electrical x16 vs mechanical x16
+- Check power data corruption during inference causes garbled output and is hard to debug.
+
+## Version Compatibility Matrix
+
+This is the tested, known-working combination:
+
+| Component | Version | Why This Version |
+|-----------|---------|-----------------|
+| Ubuntu | 24.04.3 LTS (Noble) | LTS stability, kernel 6.x for NUMA/PCIe |
+| Kernel | 6.14.0-37-generic | HWE kernel, good multi-GPU PCIe support |
+| NVIDIA Driver | 570-server (570.211.01) | Last branch with full Pascal + Volta support |
+| CUDA Toolkit | 12.0 (system) | Sufficient for compiling all needed software |
+| CUDA (driver max) | 12.8 | Forward-compatible runtime |
+| llama.cpp | Latest git | Built with `-DCMAKE_CUDA_ARCHITECTURES="61;70"` |
+| LM Studio | 0.4.6 | AppImage with CUDA env wrapper |
+| Ollama | 0.14.3 | Auto multi-GPU, no special config needed |
+| PyTorch | 2.x + cu121 | Covers both sm_61 and sm_70 |
+
+## Compute Capability Quick Reference
+
+| GPU | Architecture | Compute Cap | CUDA Arch Flag |
+|-----|-------------|-------------|----------------|
+| Tesla K80 | Kepler | 3.7 | `37` |
+| Tesla M40 | Maxwell | 5.2 | `52` |
+| **Tesla P40** | **Pascal** | **6.1** | **`61`** |
+| Tesla P100 | Pascal | 6.0 | `60` |
+| **Tesla V100** | **Volta** | **7.0** | **`70`** |
+| Tesla T4 | Turing | 7.5 | `75` |
+| A100 | Ampere | 8.0 | `80` |
+| RTX 3090 | Ampere | 8.6 | `86` |
+| RTX 4090 | Ada | 8.9 | `89` |
+| H100 | Hopper | 9.0 | `90` |
+
+If you have other older cards, just add their compute capability to the `CMAKE_CUDA_ARCHITECTURES` flag separated by semicolons.
+
+## Contributing
+
+If you've tested this guide with other GPU combinations (T4 + P40, V100 + A100, etc.), feel free to open an issue or PR with your findings. The more hardware combinations we document, the more cards we keep out of landfills.
+
+## License
+
+This guide is provided as-is under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Use it, share it, adapt it. If it saves you a weekend of debugging, consider it a win.
